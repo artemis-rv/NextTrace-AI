@@ -1,0 +1,87 @@
+# P3 Integration Requests
+
+**Owner:** Person 3
+**Branch:** feature/p3-forensics
+**Document Purpose:** Track all changes that require integration-owner approval before implementation.
+
+Do NOT implement any item in this file without explicit integration-owner approval.
+
+---
+
+## IR-001 — Authorized Export API Endpoint
+
+**Status:** Pending approval
+**Priority:** Medium
+**Requested:** 2026-10-30
+
+### Description
+Add a new API endpoint `GET /v1/forensics/{analysis_id}/export` that allows authorized users
+(dfir/admin role, with full_pcap grant if the export contains packet data) to download the
+forensic report and flow export artifact.
+
+### Proposed Changes (DO NOT implement without approval)
+- `nextrace/api/app.py`: Add route handler `GET /v1/forensics/{analysis_id}/export`
+- The handler must call `investigations.require_access(conn, actor, investigation_id, "full_pcap")` before serving any PCAP-derived content.
+- The response must stream from `store.open(ref)` with Content-Disposition: attachment.
+- Custody event must be recorded via `services.audit.record` on every download.
+
+### Required Approvals
+- Integration owner (API surface change)
+- No contract change required (uses existing `ForensicReportV1`)
+
+### Alternative (no integration change)
+The report JSON is already accessible via the existing `GET /v1/forensics/{id}/report` endpoint
+for authorized users. The export artifact (gzip flow CSV) is stored in the object store and
+accessible to admins via internal tooling. P3 marks this as an enhancement, not a blocker.
+
+---
+
+## IR-002 — IOC Snapshot Storage in Object Store
+
+**Status:** Informational (no code change required from integration)
+**Priority:** Low
+**Requested:** 2026-10-30
+
+### Description
+The IOC matching implementation (Stage 3) accepts IOC snapshots as a `dict` passed via
+`params["ioc_snapshot"]`. For production use, a persistent IOC snapshot should be stored in
+the content-addressed object store with the existing `artifact` kind, referenced by SHA-256.
+
+### Proposed Extension (integration approval needed only if contract change required)
+- Store the IOC snapshot as `kind=artifact` in the object store.
+- Pass `params["ioc_snapshot_sha256"]` instead of an inline dict.
+- The engine would load and verify the snapshot by SHA-256 before running.
+- No contract model change needed: `params` is already `dict[str, Any]`.
+- No migration needed: `params` stored as JSONB in `forensic_analyses`.
+
+### No action required until integration owner approves this workflow.
+
+---
+
+## IR-003 — Finding Priority Field in Contract
+
+**Status:** Pending approval
+**Priority:** Low
+**Requested:** 2026-10-30
+
+### Description
+The current `ForensicFindingV1` contract has no explicit `priority` or `severity` field. The
+P3-local prioritization (Stage 7) attaches priority to `ForensicReportV1.summary["prioritized_findings"]`
+rather than modifying the finding contract, to avoid requiring this approval for the initial
+implementation.
+
+### Proposed Field (requires integration-owner approval + module-owner approval)
+```python
+# In nextrace/contracts/forensics.py — ForensicFindingV1
+priority: int | None = Field(default=None, ge=1, le=5)
+```
+
+This would allow findings to be served pre-sorted by priority from the API.
+
+### Current workaround
+Priority information is stored in `ForensicReportV1.summary["prioritized_findings"]` as a list
+of `{seq, priority_score, priority_rank}` dicts. No contract modification is needed.
+
+---
+
+*No items in this document are implemented. All require approval before coding.*

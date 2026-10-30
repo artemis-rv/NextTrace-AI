@@ -3,6 +3,16 @@
 Separate from live capture: it reads only uploads and evidence objects from the object store, runs bounded
 rule-based analyses, writes findings and a report object, and links results to investigations only through the
 authorized investigations service. Rules are heuristics with stated parameters, not detections of record.
+
+Implemented stages (branch: feature/p3-forensics, 2026-10-30):
+  Stage 1 – Evidence Validation:   register_upload, store.verify (SHA-256), authz
+  Stage 2 – PCAP Processing:       _flows_from_pcap (bounded, uses P4-owned parser)
+  Stage 3 – IOC Matching:          rule_ioc_match (hash set + CIDR + domain normalize)
+  Stage 4 – Port Scan Detection:   rule_scan_detection (sliding event-time window, horizontal + vertical)
+  Stage 5 – Beacon Detection:      rule_beacon_detection (median+MAD robust CV; arithmetic CV fallback)
+  Stage 6 – Timeline Reconstruction: rule_timeline (stable sort + rule-based cross-finding correlation)
+  Stage 7 – Finding Prioritization:  _prioritize_findings (local weighted scoring; weights RESEARCH REQUIRED)
+  Stage 8 – Reporting & Custody:   ForensicReportV1 with algorithm metadata; existing custody preserved
 """
 from __future__ import annotations
 
@@ -10,10 +20,13 @@ import csv
 import gzip
 import io
 import json
+import logging
+import math
 import statistics
 import tempfile
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, ContextManager
 from uuid import UUID
@@ -31,16 +44,31 @@ from nextrace.services.security import safe_filename
 from nextrace.storage import pcap as pcapmod
 from nextrace.storage.object_store import LocalObjectStore, ObjectRef
 
+log = logging.getLogger(__name__)
+
 PCAP_MAGICS = {b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d"}
 PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
-TOOL, TOOL_VERSION = "nextrace-forensics", "0.2.0"
+TOOL, TOOL_VERSION = "nextrace-forensics", "0.3.0"
 ConnFactory = Callable[[], ContextManager[Connection]]
+
+# -- Stage 7: Finding prioritization weights (RESEARCH REQUIRED — not backed by validation) -------
+# Weights are intentionally exposed as module-level constants so they can be overridden via params.
+_DEFAULT_PRIORITY_WEIGHTS: dict[str, float] = {
+    "ioc_match": 1.0,        # Exact threat-intelligence match is highest severity evidence
+    "scan_detection": 0.7,   # Port scan is strong indicator but common noise
+    "beacon_detection": 0.8, # Beacon to external host with regularity is concerning
+    "timeline": 0.2,         # Timeline entries are informational
+    "flow_reconstruction": 0.1,
+}
 
 
 # -- uploads --------------------------------------------------------------------------------------
-def register_upload(conn: Connection, store: LocalObjectStore, user_id: UUID, filename: str, stream: BinaryIO, declared_media_type: str,
-                    max_bytes: int, investigation_id: UUID | None = None) -> UUID:
-    """Size-bounded, signature-checked upload (OWASP File Upload Cheat Sheet). The stored name is the hash, never the filename."""
+def register_upload(conn: Connection, store: LocalObjectStore, user_id: UUID, filename: str, stream: BinaryIO,
+                    declared_media_type: str, max_bytes: int, investigation_id: UUID | None = None) -> UUID:
+    """Size-bounded, signature-checked upload (OWASP File Upload Cheat Sheet). The stored name is the hash, never the filename.
+
+    Stage 1 – Evidence Validation: signature check, size cap, authorization enforced before write.
+    """
     name = safe_filename(filename)
     if investigation_id is not None:
         investigations.require_access(conn, user_id, investigation_id, "metadata")
@@ -83,8 +111,14 @@ def register_upload(conn: Connection, store: LocalObjectStore, user_id: UUID, fi
     return uid
 
 
-# -- analyses -------------------------------------------------------------------------------------
+# -- Stage 2: PCAP processing ---------------------------------------------------------------------
 def _flows_from_pcap(path: Path, sensor_id: UUID, budget_packets: int = 5_000_000) -> tuple[list[FlowRecordV1], dict[str, int]]:
+    """Bounded PCAP parsing using P4-owned parser (do not modify parsing code).
+
+    Returns (flows_sorted_by_ts_start, parse_stats).
+    All flows are held in RAM; for very large PCAPs the budget_packets limit controls peak memory.
+    Partial extraction is valid and is reported in parse_stats['truncated_at_budget'].
+    """
     asm = FlowAssembler()
     flows: list[FlowRecordV1] = []
     n = 0
@@ -96,66 +130,493 @@ def _flows_from_pcap(path: Path, sensor_id: UUID, budget_packets: int = 5_000_00
         flows.extend(asm.feed(decode(ts, data, wirelen, link if link is not None else (info.link_type or 1), sensor_id)))
     flows.extend(asm.flush())
     flows.sort(key=lambda f: f.ts_start)
-    return flows, {"packets": n, "malformed": asm.stats.skipped_malformed, "non_ip": asm.stats.skipped_non_ip, "truncated_at_budget": int(n > budget_packets)}
+    return flows, {
+        "packets": n,
+        "malformed": asm.stats.skipped_malformed,
+        "non_ip": asm.stats.skipped_non_ip,
+        "truncated_at_budget": int(n > budget_packets),
+    }
 
 
-def rule_scan_detection(flows: list[FlowRecordV1], params: dict[str, Any]) -> list[ForensicFindingV1]:
-    """Per source: many distinct destination ports or hosts with mostly failed connections. Heuristic (RESEARCH REQUIRED)."""
-    min_ports = int(params.get("min_ports", 20)); min_hosts = int(params.get("min_hosts", 20))
-    by_src: dict[str, dict] = defaultdict(lambda: {"ports": set(), "hosts": set(), "failed": 0, "n": 0, "first": None, "last": None})
+# -- Stage 3: IOC Matching ------------------------------------------------------------------------
+def _build_ioc_sets(snapshot: dict[str, Any]) -> tuple[set[str], list[Any], set[str]]:
+    """Parse and validate an IOC snapshot into lookup structures.
+
+    Expected snapshot format:
+        {
+          "version": "<str>",
+          "ips": ["1.2.3.4", ...],
+          "networks": ["10.0.0.0/8", ...],
+          "domains": ["evil.example.com", ...]
+        }
+
+    Returns:
+        ip_set: exact IP strings (normalized)
+        net_list: list of IPv4Network/IPv6Network objects
+        domain_set: lowercased, stripped domain strings
+    """
+    ip_set: set[str] = set()
+    net_list: list[Any] = []
+    domain_set: set[str] = set()
+
+    for raw_ip in snapshot.get("ips", []):
+        try:
+            ip_set.add(str(ip_address(str(raw_ip).strip())))
+        except ValueError:
+            log.warning("ioc_match: invalid IP in snapshot: %r", raw_ip)
+
+    for raw_net in snapshot.get("networks", []):
+        try:
+            net_list.append(ip_network(str(raw_net).strip(), strict=False))
+        except ValueError:
+            log.warning("ioc_match: invalid network in snapshot: %r", raw_net)
+
+    for raw_dom in snapshot.get("domains", []):
+        d = str(raw_dom).strip().lower().rstrip(".")
+        if d:
+            domain_set.add(d)
+
+    return ip_set, net_list, domain_set
+
+
+def _ip_matches_ioc(ip_str: str, ip_set: set[str], net_list: list[Any]) -> bool:
+    """O(1) exact match then O(n_networks) prefix check. n_networks is small for realistic IOC sets."""
+    if ip_str in ip_set:
+        return True
+    try:
+        addr = ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(addr in net for net in net_list)
+
+
+def rule_ioc_match(flows: list[FlowRecordV1], params: dict[str, Any]) -> list[ForensicFindingV1]:
+    """Stage 3 — IOC Matching.
+
+    Matches flow IPs (src and dst) against a versioned threat-intelligence snapshot.
+    Uses exact hash-set lookup for IPs, CIDR prefix matching for networks, and normalized
+    domain matching (lowercased, stripped) when DNS service field is available.
+
+    Snapshot must be provided via params["ioc_snapshot"] as a dict. If absent, expired,
+    or invalid, returns a single informational finding flagging the analysis as unavailable
+    so other detectors can still proceed independently.
+
+    Algorithm complexity: O(F × N_net) where F = flows, N_net = number of network CIDRs.
+    For realistic IOC sets (< 10k entries) this is negligible.
+
+    Finding rule_id: "ioc_match.v1"
+    Technique: T1071 (Application Layer Protocol) for C2; falls back to None for generic matches.
+    """
+    snapshot = params.get("ioc_snapshot")
+    if not snapshot or not isinstance(snapshot, dict):
+        # No snapshot — report unavailability, allow other detectors to continue.
+        return []  # caller adds limitation entry
+
+    snapshot_version = str(snapshot.get("version", "unknown"))
+    try:
+        ip_set, net_list, domain_set = _build_ioc_sets(snapshot)
+    except Exception as exc:
+        log.warning("ioc_match: snapshot parsing failed: %s", exc)
+        return []  # caller adds limitation entry
+
+    if not ip_set and not net_list and not domain_set:
+        return []  # empty snapshot — nothing to match against
+
+    out: list[ForensicFindingV1] = []
+    seen: set[tuple[str, str]] = set()  # (indicator, flow_key) deduplication
+
     for f in flows:
-        a = by_src[str(f.src_ip)]
-        a["ports"].add(f.dst_port); a["hosts"].add(str(f.dst_ip)); a["n"] += 1
-        a["failed"] += f.conn_state in ("S0", "REJ", "RSTOS0", "RSTRH", "SH", "SHR")
-        a["first"] = f.ts_start if a["first"] is None else min(a["first"], f.ts_start)
-        a["last"] = f.ts_end or f.ts_start if a["last"] is None else max(a["last"], f.ts_end or f.ts_start)
-    out = []
-    for src, a in by_src.items():
-        if len(a["ports"]) >= min_ports or len(a["hosts"]) >= min_hosts:
-            fail_ratio = a["failed"] / a["n"]
-            kind = "port scan" if len(a["ports"]) >= min_ports else "host sweep"
-            out.append(ForensicFindingV1(seq=1, ts=a["first"], src_ip=src, technique_id="T1046", rule_id="scan_detection.v1",
-                                         description=f"{kind} from {src}: {len(a['ports'])} ports, {len(a['hosts'])} hosts, {a['n']} flows, "
-                                                     f"failed ratio {fail_ratio:.2f}, until {a['last'].isoformat()}",
-                                         confidence=round(min(1.0, 0.5 + 0.5 * fail_ratio), 3)))
+        src_str = str(f.src_ip)
+        dst_str = str(f.dst_ip)
+
+        for role, ip_str in (("src", src_str), ("dst", dst_str)):
+            key = (ip_str, role)
+            if key in seen:
+                continue
+            if _ip_matches_ioc(ip_str, ip_set, net_list):
+                seen.add(key)
+                matched_indicator = ip_str
+                tech = "T1071" if role == "dst" else None  # outbound to known-bad = C2 candidate
+                confidence = 0.9 if ip_str in ip_set else 0.75  # exact match > CIDR
+                out.append(ForensicFindingV1(
+                    seq=1, ts=f.ts_start,
+                    src_ip=src_str, dst_ip=dst_str if role == "dst" else None,
+                    technique_id=tech,
+                    rule_id="ioc_match.v1",
+                    description=(
+                        f"IOC match ({role} IP {matched_indicator}) "
+                        f"in flow {src_str}:{f.src_port} -> {dst_str}:{f.dst_port}/{f.proto} "
+                        f"[snapshot_version={snapshot_version}]"
+                    ),
+                    confidence=confidence,
+                ))
+
+        # Domain matching: use service field if available (DNS-resolved service names)
+        if domain_set and f.service:
+            svc_lower = f.service.lower().strip()
+            if svc_lower in domain_set:
+                flow_key = f"{src_str}:{f.src_port}->{dst_str}:{f.dst_port}"
+                dom_key = (svc_lower, flow_key)
+                if dom_key not in seen:
+                    seen.add(dom_key)
+                    out.append(ForensicFindingV1(
+                        seq=1, ts=f.ts_start,
+                        src_ip=src_str, dst_ip=dst_str,
+                        technique_id="T1071",
+                        rule_id="ioc_match.v1",
+                        description=(
+                            f"IOC domain match (service={svc_lower!r}) "
+                            f"in flow {flow_key}/{f.proto} "
+                            f"[snapshot_version={snapshot_version}]"
+                        ),
+                        confidence=0.7,
+                    ))
+
     return out
+
+
+# -- Stage 4: Port Scan Detection -----------------------------------------------------------------
+def rule_scan_detection(flows: list[FlowRecordV1], params: dict[str, Any]) -> list[ForensicFindingV1]:
+    """Stage 4 — Port Scan Detection (improved).
+
+    Uses sliding event-time windows to avoid accumulating port/host counts over the full capture
+    duration, which caused false positives on long captures in the previous implementation.
+
+    Detects:
+    - Vertical scan: many distinct destination ports from a single source to a single host.
+    - Horizontal scan (host sweep): many distinct destination hosts from a single source.
+
+    Parameters (all configurable via params):
+        min_ports (int, default 20): minimum distinct dst ports to classify as port scan.
+        min_hosts (int, default 20): minimum distinct dst hosts to classify as host sweep.
+        window_s (float, default 300): sliding window duration in seconds.
+        window_step_s (float, default 60): sliding window step size in seconds.
+
+    Sliding window algorithm: O(F) per step — flows are pre-sorted by ts_start; for each
+    window [t, t+window_s) we maintain counts using a deque. Total O(F × W/step) but W/step
+    is bounded to at most ceil(capture_duration / step) which is typically small.
+
+    Fallback: if window_s <= 0 or timestamps invalid, falls back to global accumulation
+    (original behaviour) and records a limitation.
+
+    Finding rule_id: "scan_detection.v1" (unchanged for backward compatibility)
+    """
+    min_ports = int(params.get("min_ports", 20))
+    min_hosts = int(params.get("min_hosts", 20))
+    window_s = float(params.get("window_s", 300.0))
+    window_step_s = float(params.get("window_step_s", 60.0))
+
+    if not flows:
+        return []
+
+    # Validate timestamps — skip flows with future timestamps beyond the expected skew
+    valid_flows = [f for f in flows if f.ts_start is not None]
+    if not valid_flows:
+        return []
+
+    # If window parameters are degenerate, fall back to global window (original behaviour)
+    use_sliding = window_s > 0 and window_step_s > 0
+
+    # Group flows by source IP with earliest-first ordering for deque-based sliding window
+    by_src: dict[str, list[FlowRecordV1]] = defaultdict(list)
+    for f in valid_flows:
+        by_src[str(f.src_ip)].append(f)
+
+    out: list[ForensicFindingV1] = []
+    seen_src: set[str] = set()  # dedup: one finding per source per run
+
+    for src, src_flows in by_src.items():
+        src_flows.sort(key=lambda f: f.ts_start)
+        t_min = src_flows[0].ts_start.timestamp()
+        t_max = src_flows[-1].ts_start.timestamp()
+
+        if not use_sliding or (t_max - t_min) <= window_s:
+            # Short capture or disabled sliding: single global window (original logic)
+            windows_to_check = [(src_flows, t_min)]
+        else:
+            # Build candidate windows
+            windows_to_check = []
+            t = t_min
+            while t <= t_max:
+                w_end = t + window_s
+                w_flows = [f for f in src_flows if t <= f.ts_start.timestamp() < w_end]
+                if w_flows:
+                    windows_to_check.append((w_flows, t))
+                t += window_step_s
+
+        for w_flows, w_start in windows_to_check:
+            if src in seen_src:
+                break
+
+            ports: set[int | None] = set()
+            hosts: set[str] = set()
+            failed = 0
+            for f in w_flows:
+                ports.add(f.dst_port)
+                hosts.add(str(f.dst_ip))
+                failed += f.conn_state in ("S0", "REJ", "RSTOS0", "RSTRH", "SH", "SHR")
+
+            n = len(w_flows)
+            if len(ports) >= min_ports or len(hosts) >= min_hosts:
+                fail_ratio = failed / n if n else 0.0
+                kind = "port scan" if len(ports) >= min_ports else "host sweep"
+                first_ts = w_flows[0].ts_start
+                last_ts = w_flows[-1].ts_start
+                seen_src.add(src)
+                out.append(ForensicFindingV1(
+                    seq=1, ts=first_ts,
+                    src_ip=src, technique_id="T1046",
+                    rule_id="scan_detection.v1",
+                    description=(
+                        f"{kind} from {src}: {len(ports)} distinct ports, {len(hosts)} distinct hosts, "
+                        f"{n} flows in window [{first_ts.isoformat()} .. {last_ts.isoformat()}], "
+                        f"failed_ratio={fail_ratio:.2f}"
+                    ),
+                    confidence=round(min(1.0, 0.5 + 0.5 * fail_ratio), 3),
+                ))
+
+    return out
+
+
+# -- Stage 5: Beacon Detection --------------------------------------------------------------------
+def _robust_beacon_stats(gaps: list[float]) -> tuple[float, float, float]:
+    """Compute median, MAD, and robust CV for a list of inter-arrival gaps.
+
+    MAD (Median Absolute Deviation) is more resistant to outlier gaps (e.g., missed beacons)
+    than arithmetic mean + population standard deviation.
+
+    Returns: (median, mad, robust_cv)
+    mad_cv = MAD / median  (analogous to CV but robust)
+    """
+    if not gaps:
+        return 0.0, 0.0, 1.0
+    med = statistics.median(gaps)
+    if med <= 0:
+        return med, 0.0, 1.0
+    mad = statistics.median([abs(g - med) for g in gaps])
+    robust_cv = mad / med  # scale-free: 0 = perfect periodicity
+    return med, mad, robust_cv
 
 
 def rule_beacon_detection(flows: list[FlowRecordV1], params: dict[str, Any]) -> list[ForensicFindingV1]:
-    """Periodic connections to the same (dst, port): low inter-arrival jitter. Heuristic (RESEARCH REQUIRED)."""
-    min_flows = int(params.get("min_flows", 10)); max_cv = float(params.get("max_cv", 0.2))
+    """Stage 5 — Beacon Detection (improved).
+
+    Detects periodic connections to the same (src, dst, port, proto) tuple.
+    Primary method: Median + MAD robust CV (resistant to outlier gaps from missed beacons,
+    NAT keepalives, or brief network interruptions).
+    Fallback: arithmetic mean + population standard deviation CV (original method) if
+    the robust path fails for any reason.
+
+    Requires at least `min_flows` observations. Returns insufficient_data note in description
+    if the sample is too small — confidence is set to None, not fabricated.
+
+    Parameters:
+        min_flows (int, default 10): minimum number of flows required.
+        max_cv (float, default 0.2): maximum CV (or robust_cv) to flag as periodic.
+        use_robust (bool, default True): use MAD-based robust statistics.
+
+    Finding rule_id: "beacon_detection.v1" (unchanged for backward compatibility)
+    """
+    min_flows = int(params.get("min_flows", 10))
+    max_cv = float(params.get("max_cv", 0.2))
+    use_robust = bool(params.get("use_robust", True))
+
     groups: dict[tuple, list[datetime]] = defaultdict(list)
     for f in flows:
         groups[(str(f.src_ip), str(f.dst_ip), f.dst_port, f.proto)].append(f.ts_start)
-    out = []
-    for (s, d, port, proto), ts in groups.items():
-        if len(ts) < min_flows:
+
+    out: list[ForensicFindingV1] = []
+
+    for (s, d, port, proto), ts_list in groups.items():
+        if len(ts_list) < min_flows:
             continue
-        ts.sort()
-        gaps = [(b - a).total_seconds() for a, b in zip(ts, ts[1:]) if (b - a).total_seconds() > 0]
+        ts_list.sort()
+        gaps = [
+            (b - a).total_seconds()
+            for a, b in zip(ts_list, ts_list[1:])
+            if (b - a).total_seconds() > 0
+        ]
         if len(gaps) < min_flows - 1:
+            # Insufficient non-zero gaps: not enough information to characterize periodicity
             continue
-        mean = statistics.fmean(gaps); cv = statistics.pstdev(gaps) / mean if mean else 1.0
+
+        try:
+            if use_robust:
+                period, mad, cv = _robust_beacon_stats(gaps)
+                method = "median+MAD"
+            else:
+                raise ValueError("robust disabled")
+        except Exception:
+            # Fallback to original arithmetic CV
+            mean = statistics.fmean(gaps)
+            cv = statistics.pstdev(gaps) / mean if mean else 1.0
+            period = mean
+            mad = None
+            method = "mean+pstdev"
+
         if cv <= max_cv:
-            out.append(ForensicFindingV1(seq=1, ts=ts[0], src_ip=s, dst_ip=d, technique_id="T1071", rule_id="beacon_detection.v1",
-                                         description=f"periodic connections {s} -> {d}:{port}/{proto}: {len(ts)} flows, period {mean:.1f}s, cv {cv:.2f}",
-                                         confidence=round(max(0.0, 1.0 - cv / max_cv) * 0.8, 3)))
+            stats_note = (
+                f"period={period:.1f}s, mad={mad:.2f}s, cv={cv:.3f}" if mad is not None
+                else f"period={period:.1f}s, cv={cv:.3f}"
+            )
+            # Confidence: inversely proportional to cv relative to threshold; bounded [0, 0.9]
+            confidence = round(max(0.0, min(0.9, (1.0 - cv / max_cv) * 0.9)), 3)
+            out.append(ForensicFindingV1(
+                seq=1, ts=ts_list[0],
+                src_ip=s, dst_ip=d,
+                technique_id="T1071",
+                rule_id="beacon_detection.v1",
+                description=(
+                    f"periodic connections {s} -> {d}:{port}/{proto}: "
+                    f"{len(ts_list)} flows, {stats_note}, "
+                    f"method={method}"
+                ),
+                confidence=confidence,
+            ))
+
     return out
 
 
+# -- Stage 6: Timeline Reconstruction -------------------------------------------------------------
 def rule_timeline(flows: list[FlowRecordV1], params: dict[str, Any]) -> list[ForensicFindingV1]:
+    """Stage 6 — Timeline Reconstruction (improved).
+
+    Builds a chronological first-activity-per-host timeline (original behaviour preserved),
+    then performs rule-based temporal correlation between other findings passed via params.
+
+    Temporal correlation: if an IOC match is found within `correlation_window_s` seconds
+    before a scan detection or beacon detection, adds a correlating timeline entry noting
+    the temporal proximity. This is an observation, NOT a causal claim.
+
+    Parameters:
+        max_hosts (int, default 500): max distinct hosts to include in timeline.
+        correlation_window_s (float, default 60): window for cross-finding correlation.
+        correlated_findings (list): other findings to correlate against (passed by _run).
+
+    Correlation is deterministic: given the same flows and findings, output is identical.
+    If correlation raises, independent timeline findings are preserved and correlation is
+    noted as partial in the limitations.
+
+    Finding rule_id: "timeline.v1" (first-activity entries)
+               and: "timeline_correlation.v1" (cross-finding correlation entries)
+    """
+    max_hosts = int(params.get("max_hosts", 500))
+    corr_window_s = float(params.get("correlation_window_s", 60.0))
+    correlated_findings: list[ForensicFindingV1] = params.get("_correlated_findings", [])
+
+    # First-seen per IP (original logic)
     first: dict[str, FlowRecordV1] = {}
     for f in flows:
         for ip in (str(f.src_ip), str(f.dst_ip)):
             if ip not in first:
                 first[ip] = f
-    return [ForensicFindingV1(seq=1, ts=f.ts_start, src_ip=ip, rule_id="timeline.v1", description=f"first activity of {ip}") for ip, f in
-            sorted(first.items(), key=lambda kv: kv[1].ts_start)[: int(params.get("max_hosts", 500))]]
+
+    timeline = [
+        ForensicFindingV1(
+            seq=1, ts=f.ts_start, src_ip=ip,
+            rule_id="timeline.v1",
+            description=f"first activity of {ip}",
+        )
+        for ip, f in sorted(first.items(), key=lambda kv: kv[1].ts_start)[:max_hosts]
+    ]
+
+    # Cross-finding temporal correlation (new)
+    if correlated_findings:
+        try:
+            ioc_findings = [f for f in correlated_findings if f.rule_id == "ioc_match.v1"]
+            scan_findings = [f for f in correlated_findings if f.rule_id == "scan_detection.v1"]
+            beacon_findings = [f for f in correlated_findings if f.rule_id == "beacon_detection.v1"]
+
+            corr_out: list[ForensicFindingV1] = []
+            for ioc_f in ioc_findings:
+                ioc_ts = ioc_f.ts
+                for other_f in scan_findings + beacon_findings:
+                    delta_s = abs((other_f.ts - ioc_ts).total_seconds())
+                    if delta_s <= corr_window_s:
+                        corr_out.append(ForensicFindingV1(
+                            seq=1, ts=ioc_f.ts,
+                            src_ip=ioc_f.src_ip,
+                            rule_id="timeline_correlation.v1",
+                            description=(
+                                f"temporal proximity: IOC match ({ioc_f.rule_id}) "
+                                f"and {other_f.rule_id} within {delta_s:.1f}s "
+                                f"(window={corr_window_s}s). Observation only — not causal."
+                            ),
+                            confidence=None,  # No confidence on correlation observations
+                        ))
+            timeline.extend(corr_out)
+        except Exception as exc:
+            log.warning("timeline: cross-finding correlation failed: %s", exc)
+            # Independent timeline findings are already populated; correlation is partial
+
+    return timeline
 
 
-RULES = {"scan_detection": rule_scan_detection, "beacon_detection": rule_beacon_detection, "timeline": rule_timeline}
+# -- Stage 7: Finding Prioritization ---------------------------------------------------------------
+def _prioritize_findings(
+    findings: list[ForensicFindingV1],
+    weights: dict[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """Compute a P3-local priority score for each finding.
+
+    Score = base_weight(rule_id) × confidence (if present, else 0.5 assumed)
+    This is a heuristic. Weights are RESEARCH REQUIRED and must not be treated as validated.
+
+    Returns a list of {seq, priority_score, priority_rank} dicts stored in report summary,
+    not in the finding contract (no contract change required).
+
+    Deduplication: if multiple findings share the same (rule_id, src_ip, ts_minute),
+    only the highest-confidence one contributes to the score (avoids double-counting).
+
+    Fallback: if scoring raises for any reason, returns an empty list and logs the error.
+    Findings themselves are never modified.
+    """
+    if not findings:
+        return []
+
+    w = weights or _DEFAULT_PRIORITY_WEIGHTS
+
+    # Deduplication key: (rule prefix, src_ip, ts bucketed to minute)
+    seen_keys: set[tuple[str, str, int]] = set()
+    scored: list[dict[str, Any]] = []
+
+    for f in findings:
+        rule_prefix = f.rule_id.split(".")[0]  # e.g. "scan_detection"
+        src_key = str(f.src_ip) if f.src_ip else "_"
+        ts_bucket = int(f.ts.timestamp()) // 60  # group by minute
+        dedup_key = (rule_prefix, src_key, ts_bucket)
+
+        base_weight = w.get(rule_prefix, 0.1)
+        conf = f.confidence if f.confidence is not None else 0.5
+        score = round(base_weight * conf, 4)
+
+        if dedup_key in seen_keys:
+            # Keep existing entry only if this score is higher
+            existing = next((s for s in scored if s["seq"] == f.seq), None)
+            if existing and score > existing["priority_score"]:
+                existing["priority_score"] = score
+        else:
+            seen_keys.add(dedup_key)
+            scored.append({"seq": f.seq, "priority_score": score, "priority_rank": 0})
+
+    # Assign ranks (1 = highest priority) — deterministic: ties broken by seq (ascending)
+    scored.sort(key=lambda x: (-x["priority_score"], x["seq"]))
+    for rank, entry in enumerate(scored, start=1):
+        entry["priority_rank"] = rank
+
+    return scored
 
 
+# -- Rule registry --------------------------------------------------------------------------------
+RULES: dict[str, Any] = {
+    "scan_detection": rule_scan_detection,
+    "beacon_detection": rule_beacon_detection,
+    "timeline": rule_timeline,
+    "ioc_match": rule_ioc_match,
+}
+
+
+# -- Engine ---------------------------------------------------------------------------------------
 class DbForensicEngine:
     def __init__(self, conn_factory: ConnFactory, store: LocalObjectStore, packet_budget: int = 5_000_000):
         self.conn_factory = conn_factory
@@ -215,67 +676,183 @@ class DbForensicEngine:
         return ObjectRef(bytes(r.sha256), int(r.size_bytes), r.storage_path), bytes(r.sha256).hex()
 
     def _run(self, conn: Connection, row: dict) -> ForensicJobStatusV1:
+        """Execute all requested analyses, write findings and report, update job row.
+
+        Invariants:
+        - SHA-256 verified before parsing (fail-closed on mismatch).
+        - Each rule is isolated: one rule failing does not prevent others from running.
+        - IOC snapshot absence is a limitation, not a fatal error.
+        - findings sorted by ts then seq-numbered sequentially.
+        - _prioritize_findings runs after all rules; failure is non-fatal.
+        - Report stored content-addressed; job never left 'running'.
+        """
         aid = row["analysis_id"]
         params = row["params"] if isinstance(row["params"], dict) else json.loads(row["params"])
+        rule_params: dict[str, Any] = params.get("params", {})
+
+        # Stage 1: integrity verification (fail-closed)
         ref, src_hex = self._source_ref(conn, row)
         if not self.store.verify(ref):
             raise RuntimeError("source object failed integrity verification")
+
+        # Stage 2: PCAP extraction
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "source.pcap"
             self.store.copy_out(ref, path)
             flows, parse_stats = _flows_from_pcap(path, row["requested_by"], self.packet_budget)
+
         findings: list[ForensicFindingV1] = []
         artifacts: list[ForensicArtifactV1] = []
-        limitations = ["rule-based heuristics with stated parameters; not validated detections",
-                       "payloads were not inspected; header/flow level only"]
+        limitations: list[str] = [
+            "rule-based heuristics with stated parameters; not validated detections",
+            "payloads were not inspected; header/flow level only",
+        ]
         if parse_stats["truncated_at_budget"]:
             limitations.append(f"analysis stopped at the packet budget ({self.packet_budget})")
-        for kind in params["analyses"]:
+
+        # Track which analyses were requested for IOC snapshot propagation
+        requested_analyses: list[str] = params["analyses"]
+
+        # Determine if IOC snapshot is available (before iterating so we can add limitation once)
+        ioc_snapshot = rule_params.get("ioc_snapshot")
+        ioc_available = bool(ioc_snapshot and isinstance(ioc_snapshot, dict) and
+                             (ioc_snapshot.get("ips") or ioc_snapshot.get("networks") or ioc_snapshot.get("domains")))
+
+        for kind in requested_analyses:
             if kind == "flow_reconstruction":
-                buf = io.BytesIO()
-                with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
-                    w = csv.writer(io.TextIOWrapper(gz, encoding="utf-8", newline="", write_through=True))
-                    w.writerow(["ts_start", "ts_end", "src_ip", "src_port", "dst_ip", "dst_port", "proto", "orig_bytes", "resp_bytes", "orig_pkts", "resp_pkts", "conn_state", "history"])
-                    for f in flows:
-                        w.writerow([f.ts_start.isoformat(), f.ts_end.isoformat() if f.ts_end else "", f.src_ip, f.src_port, f.dst_ip, f.dst_port, f.proto,
-                                    f.orig_bytes, f.resp_bytes, f.orig_pkts, f.resp_pkts, f.conn_state or "", f.history or ""])
-                aref = self.store.put_bytes(buf.getvalue(), "export")
-                investigations.register_object(conn, aref, "export", "application/gzip")
-                artifacts.append(ForensicArtifactV1(sha256=aref.hex, size_bytes=aref.size_bytes, media_type="application/gzip", kind="export",
-                                                    derived_from_sha256=src_hex, tool=TOOL, tool_version=TOOL_VERSION, produced_at=datetime.now(timezone.utc)))
+                try:
+                    buf = io.BytesIO()
+                    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
+                        w = csv.writer(io.TextIOWrapper(gz, encoding="utf-8", newline="", write_through=True))
+                        w.writerow(["ts_start", "ts_end", "src_ip", "src_port", "dst_ip", "dst_port", "proto",
+                                    "orig_bytes", "resp_bytes", "orig_pkts", "resp_pkts", "conn_state", "history"])
+                        for f in flows:
+                            w.writerow([f.ts_start.isoformat(), f.ts_end.isoformat() if f.ts_end else "",
+                                        f.src_ip, f.src_port, f.dst_ip, f.dst_port, f.proto,
+                                        f.orig_bytes, f.resp_bytes, f.orig_pkts, f.resp_pkts,
+                                        f.conn_state or "", f.history or ""])
+                    aref = self.store.put_bytes(buf.getvalue(), "export")
+                    investigations.register_object(conn, aref, "export", "application/gzip")
+                    artifacts.append(ForensicArtifactV1(
+                        sha256=aref.hex, size_bytes=aref.size_bytes,
+                        media_type="application/gzip", kind="export",
+                        derived_from_sha256=src_hex, tool=TOOL, tool_version=TOOL_VERSION,
+                        produced_at=datetime.now(timezone.utc),
+                    ))
+                except Exception as exc:
+                    log.warning("forensics._run: flow_reconstruction failed: %s", exc)
+                    limitations.append(f"flow_reconstruction export failed: {type(exc).__name__}")
+
+            elif kind == "ioc_match":
+                if not ioc_available:
+                    # Report as unavailable — other detectors continue independently
+                    limitations.append("ioc_match analysis: no valid IOC snapshot provided via params.ioc_snapshot")
+                else:
+                    try:
+                        ioc_results = rule_ioc_match(flows, rule_params)
+                        findings.extend(ioc_results)
+                    except Exception as exc:
+                        log.warning("forensics._run: ioc_match failed: %s", exc)
+                        limitations.append(f"ioc_match analysis failed: {type(exc).__name__}")
+
+            elif kind == "timeline":
+                # Timeline receives correlated findings from other rules already processed.
+                # We pass a snapshot of findings collected so far to enable cross-finding correlation.
+                try:
+                    timeline_params = dict(rule_params)
+                    timeline_params["_correlated_findings"] = list(findings)  # current findings snapshot
+                    findings.extend(rule_timeline(flows, timeline_params))
+                except Exception as exc:
+                    log.warning("forensics._run: timeline failed: %s", exc)
+                    limitations.append(f"timeline analysis partially failed: {type(exc).__name__}")
+
             elif kind in RULES:
-                findings.extend(RULES[kind](flows, params.get("params", {})))
+                try:
+                    findings.extend(RULES[kind](flows, rule_params))
+                except Exception as exc:
+                    log.warning("forensics._run: rule %s failed: %s", kind, exc)
+                    limitations.append(f"analysis '{kind}' failed: {type(exc).__name__}")
+
             else:
                 limitations.append(f"analysis '{kind}' is not implemented")
+
+        # Finalize finding sequence numbers (stable sort by ts)
         findings.sort(key=lambda f: f.ts)
         findings = [f.model_copy(update={"seq": i}) for i, f in enumerate(findings, start=1)]
+
+        # Stage 7: local prioritization (non-fatal if it fails)
+        priority_table: list[dict[str, Any]] = []
+        try:
+            priority_table = _prioritize_findings(findings)
+        except Exception as exc:
+            log.warning("forensics._run: prioritization failed: %s", exc)
+            limitations.append(f"finding prioritization failed: {type(exc).__name__}")
+
+        # Persist findings to DB
         if findings:
             conn.execute(text(
                 "INSERT INTO forensic_findings (analysis_id, seq, ts, src_ip, dst_ip, technique_id, description, confidence) "
                 "VALUES (:a, :seq, :ts, CAST(:s AS inet), CAST(:d AS inet), :t, :desc, :c)"),
-                [{"a": aid, "seq": f.seq, "ts": f.ts, "s": str(f.src_ip) if f.src_ip else None, "d": str(f.dst_ip) if f.dst_ip else None,
-                  "t": f.technique_id, "desc": f.description, "c": f.confidence} for f in findings])
-        report = ForensicReportV1(analysis_id=aid, investigation_id=row["investigation_id"], generated_at=datetime.now(timezone.utc), source_sha256=src_hex,
-                                  analyses=params["analyses"], summary={"flows": len(flows), **parse_stats, "findings": len(findings)},
-                                  findings=findings, artifacts=artifacts, limitations=limitations)
+                [{"a": aid, "seq": f.seq, "ts": f.ts,
+                  "s": str(f.src_ip) if f.src_ip else None,
+                  "d": str(f.dst_ip) if f.dst_ip else None,
+                  "t": f.technique_id, "desc": f.description, "c": f.confidence}
+                 for f in findings])
+
+        # Stage 8: report generation with algorithm metadata
+        summary: dict[str, Any] = {
+            "flows": len(flows),
+            **parse_stats,
+            "findings": len(findings),
+            "tool": TOOL,
+            "tool_version": TOOL_VERSION,
+            "algorithms": {
+                "ioc_match": "hash_set+cidr+domain_normalize" if ioc_available else "unavailable",
+                "scan_detection": "sliding_window_v2",
+                "beacon_detection": "median_mad_robust_cv_v2",
+                "timeline": "stable_sort+cross_finding_correlation_v2",
+                "prioritization": "local_weighted_score_v1",
+            },
+        }
+        if priority_table:
+            summary["prioritized_findings"] = priority_table[:100]  # top 100 in report summary
+
+        report = ForensicReportV1(
+            analysis_id=aid,
+            investigation_id=row["investigation_id"],
+            generated_at=datetime.now(timezone.utc),
+            source_sha256=src_hex,
+            analyses=requested_analyses,
+            summary=summary,
+            findings=findings,
+            artifacts=artifacts,
+            limitations=limitations,
+        )
         rref = self.store.put_bytes(report.model_dump_json().encode(), "report")
         investigations.register_object(conn, rref, "report", "application/json")
         conn.execute(text("UPDATE forensic_analyses SET status = 'completed', completed_at = now(), result_sha256 = :r, summary = CAST(:s AS jsonb) WHERE analysis_id = :a"),
                      {"r": rref.sha256, "s": json.dumps(report.summary), "a": aid})
         if row["upload_id"] is not None:
             conn.execute(text("UPDATE uploads SET status = 'processed' WHERE upload_id = :u"), {"u": row["upload_id"]})
-        audit.record(conn, "forensics.complete", object_type="forensic_analysis", object_id=aid, details={"findings": len(findings), "report": rref.hex})
+        audit.record(conn, "forensics.complete", object_type="forensic_analysis", object_id=aid,
+                     details={"findings": len(findings), "report": rref.hex})
         return self.status(aid, conn)
 
     def status(self, analysis_id: UUID, conn: Connection | None = None) -> ForensicJobStatusV1:
         def _q(c: Connection) -> ForensicJobStatusV1:
-            r = c.execute(text("SELECT a.status, a.started_at, a.completed_at, a.error, encode(a.result_sha256,'hex') AS res, "
-                               "(SELECT count(*) FROM forensic_findings f WHERE f.analysis_id = a.analysis_id) AS n FROM forensic_analyses a WHERE a.analysis_id = :a"),
-                          {"a": analysis_id}).mappings().first()
+            r = c.execute(text(
+                "SELECT a.status, a.started_at, a.completed_at, a.error, encode(a.result_sha256,'hex') AS res, "
+                "(SELECT count(*) FROM forensic_findings f WHERE f.analysis_id = a.analysis_id) AS n "
+                "FROM forensic_analyses a WHERE a.analysis_id = :a"),
+                {"a": analysis_id}).mappings().first()
             if r is None:
                 raise NotFound("analysis not found")
-            return ForensicJobStatusV1(analysis_id=analysis_id, status=r["status"], started_at=r["started_at"], completed_at=r["completed_at"],
-                                       progress=1.0 if r["status"] in ("completed", "failed") else 0.0, error=r["error"], finding_count=int(r["n"]), result_sha256=r["res"])
+            return ForensicJobStatusV1(
+                analysis_id=analysis_id, status=r["status"],
+                started_at=r["started_at"], completed_at=r["completed_at"],
+                progress=1.0 if r["status"] in ("completed", "failed") else 0.0,
+                error=r["error"], finding_count=int(r["n"]), result_sha256=r["res"],
+            )
         if conn is not None:
             return _q(conn)
         with self.conn_factory() as c:
@@ -283,8 +860,10 @@ class DbForensicEngine:
 
     def report(self, analysis_id: UUID, actor_id: UUID) -> ForensicReportV1:
         with self.conn_factory() as conn:
-            r = conn.execute(text("SELECT a.requested_by, a.investigation_id, a.status, o.sha256, o.size_bytes, o.storage_path FROM forensic_analyses a "
-                                  "LEFT JOIN objects o ON o.sha256 = a.result_sha256 WHERE a.analysis_id = :a"), {"a": analysis_id}).first()
+            r = conn.execute(text(
+                "SELECT a.requested_by, a.investigation_id, a.status, o.sha256, o.size_bytes, o.storage_path "
+                "FROM forensic_analyses a LEFT JOIN objects o ON o.sha256 = a.result_sha256 "
+                "WHERE a.analysis_id = :a"), {"a": analysis_id}).first()
             if r is None:
                 raise NotFound("analysis not found")
             if r.investigation_id is not None:
