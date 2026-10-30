@@ -374,19 +374,20 @@ def rule_scan_detection(flows: list[FlowRecordV1], params: dict[str, Any]) -> li
 
         if not use_sliding or (t_max - t_min) <= window_s:
             # Short capture or disabled sliding: single global window (original logic)
-            windows_to_check = [(src_flows, t_min)]
+            window_iter = [(src_flows, t_min)]
         else:
-            # Build candidate windows
-            windows_to_check = []
-            t = t_min
-            while t <= t_max:
-                w_end = t + window_s
-                w_flows = [f for f in src_flows if t <= f.ts_start.timestamp() < w_end]
-                if w_flows:
-                    windows_to_check.append((w_flows, t))
-                t += window_step_s
+            # Lazy candidate window generator to avoid large intermediate list allocations on long captures
+            def _iter_windows():
+                t = t_min
+                while t <= t_max:
+                    w_end = t + window_s
+                    w_flows = [f for f in src_flows if t <= f.ts_start.timestamp() < w_end]
+                    if w_flows:
+                        yield w_flows, t
+                    t += window_step_s
+            window_iter = _iter_windows()
 
-        for w_flows, w_start in windows_to_check:
+        for w_flows, w_start in window_iter:
             if src in seen_src:
                 break
 
