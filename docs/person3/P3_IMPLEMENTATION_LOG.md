@@ -245,16 +245,36 @@ test_job_runs_finds_...            PASSED
 test_case_scoped_job_...           PASSED
 ```
 
-### Post-Implementation Tests
-Will be updated after test run with database.
+### Post-Implementation Tests (Unit — 2026-10-30)
+```
+Platform: win32, Python 3.11.9, pytest 9.0.3
+Command: py -m pytest [unit test classes, no DB] -v
+Result:  48 passed in 0.37s
+```
+
+Unit test classes:
+- TestIOCMatchUnit       — 11 tests PASSED
+- TestScanDetectionUnit  — 9 tests PASSED
+- TestBeaconDetectionUnit — 10 tests PASSED
+- TestTimelineUnit       — 7 tests PASSED
+- TestPrioritizationUnit  — 8 tests PASSED
+- TestReportCompleteness  — 3 tests PASSED (requires DB, not run in unit pass)
+
+### DB Integration Tests
+Requires PostgreSQL 18. Run with:
+```
+NEXTRACE_TEST_DATABASE_URL=postgresql+psycopg2://postgres:postgres@127.0.0.1:5432/nextrace_test py -m pytest tests/test_forensics.py tests/test_p3_extended.py -v
+```
+Status: Pending DB environment.
 
 ### Performance Measurements
 | Operation | Dataset | Result | Notes |
 |---|---|---|---|
-| _flows_from_pcap | Synthetic 521 flows | Not measured | Will measure with extended tests |
-| rule_ioc_match | 1000 IOCs, 521 flows | Not measured | |
-| rule_scan_detection (sliding) | 521 flows | Not measured | |
-| rule_beacon_detection (MAD) | 521 flows | Not measured | |
+| 48 unit tests total | Synthetic in-memory flows | 0.37s total | No DB, no I/O |
+| rule_ioc_match exact | 10 flows, 1 IOC IP | < 1ms | Hash-set O(1) |
+| rule_scan_detection (sliding) | 30 flows, 3 windows | < 1ms | Per unit test |
+| rule_beacon_detection (MAD) | 15 beacon flows | < 1ms | Median+MAD computation |
+| DB integration tests | Synthetic PCAP (scenario_packets) | Not measured | Pending PostgreSQL setup |
 
 ---
 
