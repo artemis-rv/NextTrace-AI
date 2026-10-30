@@ -14,8 +14,13 @@ All tests use the existing backend_helpers fixtures; no shared contract or servi
 """
 from __future__ import annotations
 
+import csv
+import gzip
 import io
+from pathlib import Path
 import struct
+import tempfile
+import tracemalloc
 import uuid
 from datetime import datetime, timedelta, timezone
 from ipaddress import IPv4Address
@@ -26,6 +31,7 @@ from nextrace.contracts.forensics import ForensicFindingV1, ForensicJobRequestV1
 from nextrace.modules.forensics.engine import (
     DbForensicEngine,
     _build_ioc_sets,
+    _flows_from_pcap,
     _ip_matches_ioc,
     _prioritize_findings,
     _robust_beacon_stats,
@@ -118,12 +124,24 @@ class TestIOCMatchUnit:
         assert findings
         assert findings[0].confidence == 0.75  # CIDR match < exact match confidence
 
-    def test_rule_ioc_match_domain_hit(self):
+    def test_rule_ioc_match_domain_hit_with_validated_dns_metadata(self):
+        flows = [_make_flow("10.0.0.1", "1.2.3.4", 443)]
+        snapshot = {"version": "v1", "ips": [], "networks": [], "domains": ["evil.example.com"]}
+        findings = rule_ioc_match(flows, {
+            "ioc_snapshot": snapshot,
+            "dns_metadata": {"1.2.3.4": "evil.example.com"},
+        })
+        assert findings
+        assert "evil.example.com" in findings[0].description
+        assert findings[0].technique_id == "T1071"
+
+    def test_rule_ioc_match_domain_without_dns_metadata_skipped(self):
+        """Domain IOCs without validated DNS metadata must NOT match against flow service field."""
         flows = [_make_flow("10.0.0.1", "1.2.3.4", 443, service="evil.example.com")]
         snapshot = {"version": "v1", "ips": [], "networks": [], "domains": ["evil.example.com"]}
         findings = rule_ioc_match(flows, {"ioc_snapshot": snapshot})
-        assert findings
-        assert "evil.example.com" in findings[0].description
+        # Must NOT match on FlowRecordV1.service (service is protocol/port name, not domain)
+        assert findings == []
 
     def test_rule_ioc_match_no_snapshot_returns_empty(self):
         flows = [_make_flow("10.0.0.1", "1.2.3.4", 443)]
@@ -514,7 +532,179 @@ class TestPrioritizationUnit:
 
 
 # ---------------------------------------------------------------------------
-# Stage 8: Report completeness (requires DB — uses existing conftest fixtures)
+# Stage 8: Memory Optimization, Budgets & Streaming — unit tests (no DB)
+# ---------------------------------------------------------------------------
+class TestPCAPBudgetAndMemoryUnit:
+    def test_flow_budget_enforcement(self, tmp_path):
+        """Enforcing budget_flows halts flow accumulation and flags truncated_at_flow_budget."""
+        pcap_file = tmp_path / "test_flow_budget.pcap"
+        write_pcap(pcap_file, scenario_packets(an_hour_ago(), beacon_count=20, beacon_period_s=5.0))
+
+        sensor_id = uuid.uuid4()
+        flows, stats = _flows_from_pcap(pcap_file, sensor_id, budget_packets=5000, budget_flows=3)
+        assert len(flows) <= 3
+        assert stats["truncated_at_flow_budget"] == 1
+        assert stats["truncated_at_packet_budget"] == 0
+        assert stats["truncated_at_budget"] == 1
+        assert stats["flows_extracted"] == len(flows)
+
+    def test_packet_budget_enforcement(self, tmp_path):
+        """Enforcing budget_packets breaks packet iteration and flags truncated_at_packet_budget."""
+        pcap_file = tmp_path / "test_pkt_budget.pcap"
+        write_pcap(pcap_file, scenario_packets(an_hour_ago(), beacon_count=20, beacon_period_s=5.0))
+
+        sensor_id = uuid.uuid4()
+        flows, stats = _flows_from_pcap(pcap_file, sensor_id, budget_packets=5, budget_flows=5000)
+        assert stats["truncated_at_packet_budget"] == 1
+        assert stats["truncated_at_flow_budget"] == 0
+        assert stats["truncated_at_budget"] == 1
+
+    def test_both_budgets_untruncated_on_small_capture(self, tmp_path):
+        """When capture is within both budgets, truncated flags are all 0."""
+        pcap_file = tmp_path / "test_normal.pcap"
+        write_pcap(pcap_file, scenario_packets(an_hour_ago(), beacon_count=5, beacon_period_s=10.0))
+
+        sensor_id = uuid.uuid4()
+        flows, stats = _flows_from_pcap(pcap_file, sensor_id, budget_packets=10_000, budget_flows=10_000)
+        assert stats["truncated_at_packet_budget"] == 0
+        assert stats["truncated_at_flow_budget"] == 0
+        assert stats["truncated_at_budget"] == 0
+
+    def test_disk_backed_export_stream_and_cleanup(self, tmp_path):
+        """Flow reconstruction streams to disk-backed temporary gzip and unlinks file safely."""
+        flows = [
+            _make_flow("10.0.0.1", "10.0.1.5", 443, ts_offset_s=i * 1.0)
+            for i in range(10)
+        ]
+        tmp_export = tmp_path / "export_test.csv.gz"
+
+        # Simulate the streaming export algorithm used in DbForensicEngine._run
+        with open(tmp_export, "wb") as f_out:
+            with gzip.GzipFile(filename="", fileobj=f_out, mode="wb", mtime=0) as gz:
+                w = csv.writer(io.TextIOWrapper(gz, encoding="utf-8", newline="", write_through=True))
+                w.writerow(["ts_start", "ts_end", "src_ip", "src_port", "dst_ip", "dst_port", "proto",
+                            "orig_bytes", "resp_bytes", "orig_pkts", "resp_pkts", "conn_state", "history"])
+                for f in flows:
+                    w.writerow([f.ts_start.isoformat(), f.ts_end.isoformat() if f.ts_end else "",
+                                f.src_ip, f.src_port, f.dst_ip, f.dst_port, f.proto,
+                                f.orig_bytes, f.resp_bytes, f.orig_pkts, f.resp_pkts,
+                                f.conn_state or "", f.history or ""])
+
+        assert tmp_export.exists()
+        # Read back and verify valid gzip header and decompressed CSV rows
+        with gzip.open(tmp_export, "rt", encoding="utf-8") as gz_in:
+            reader = list(csv.reader(gz_in))
+            assert len(reader) == 11  # 1 header + 10 flows
+            assert reader[0][0] == "ts_start"
+            assert reader[1][2] == "10.0.0.1"
+
+        # Verify safe cleanup
+        tmp_export.unlink(missing_ok=True)
+        assert not tmp_export.exists()
+
+    def test_pcap_memory_and_throughput_benchmark(self, tmp_path):
+        """Benchmark peak memory and runtime using tracemalloc on representative traffic."""
+        pcap_file = tmp_path / "bench.pcap"
+        # 100 scanner packets + 30 beacon packets
+        write_pcap(pcap_file, scenario_packets(an_hour_ago(), beacon_count=30, beacon_period_s=5.0))
+
+        tracemalloc.start()
+        t0 = datetime.now(timezone.utc)
+
+        sensor_id = uuid.uuid4()
+        flows, stats = _flows_from_pcap(pcap_file, sensor_id, budget_packets=10_000, budget_flows=5_000)
+        scan_findings = rule_scan_detection(flows, {"min_ports": 20, "window_s": 300.0})
+        beacon_findings = rule_beacon_detection(flows, {"min_flows": 10, "max_cv": 0.2})
+
+        t1 = datetime.now(timezone.utc)
+        current_mem, peak_mem = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        duration_ms = (t1 - t0).total_seconds() * 1000.0
+        peak_mb = peak_mem / (1024 * 1024)
+
+        # Assert memory stays under 25MB for parsing and rule execution
+        assert peak_mb < 25.0, f"Peak memory too high: {peak_mb:.2f}MB"
+        # Assert fast turnaround (< 3000ms)
+        assert duration_ms < 3000.0, f"Runtime too slow: {duration_ms:.1f}ms"
+        assert stats["packets"] > 0
+
+
+# ---------------------------------------------------------------------------
+# Stage 9: Failure Handling & Determinism — unit tests (no DB)
+# ---------------------------------------------------------------------------
+class TestFailureHandlingAndIntegrityUnit:
+    def test_insufficient_beacon_flows_no_false_positive(self):
+        """Beacon detector must not fabricate findings when sample is below min_flows."""
+        flows = [_make_flow("10.0.0.1", "10.0.0.2", 443, ts_offset_s=i * 10.0) for i in range(3)]
+        findings = rule_beacon_detection(flows, {"min_flows": 10})
+        assert findings == []
+
+    def test_irregular_intervals_rejected_by_mad(self):
+        """Random intervals with high MAD must be rejected as non-periodic."""
+        intervals = [1.0, 45.0, 2.0, 120.0, 3.0, 90.0, 1.5, 300.0, 4.0, 50.0]
+        t = 0.0
+        flows = []
+        for gap in intervals:
+            t += gap
+            flows.append(_make_flow("10.0.0.1", "10.0.0.2", 443, ts_offset_s=t))
+        findings = rule_beacon_detection(flows, {"min_flows": 8, "max_cv": 0.2, "use_robust": True})
+        assert findings == []
+
+    def test_missing_ioc_snapshot_returns_empty_cleanly(self):
+        """Missing or malformed IOC snapshot returns empty list; caller adds limitation."""
+        flows = [_make_flow("10.0.0.1", "10.0.0.2", 443)]
+        assert rule_ioc_match(flows, {}) == []
+        assert rule_ioc_match(flows, {"ioc_snapshot": None}) == []
+        assert rule_ioc_match(flows, {"ioc_snapshot": "not a dict"}) == []
+
+    def test_scan_detection_empty_flows_safe(self):
+        assert rule_scan_detection([], {}) == []
+
+    def test_beacon_detection_empty_flows_safe(self):
+        assert rule_beacon_detection([], {}) == []
+
+    def test_timeline_empty_flows_safe(self):
+        assert rule_timeline([], {}) == []
+
+    def test_prioritize_empty_findings_safe(self):
+        assert _prioritize_findings([]) == []
+
+
+class TestDeterministicResultsUnit:
+    def test_deterministic_rule_outputs(self):
+        """Running the same rules on the same flows must return identical finding contents and order."""
+        flows = [
+            _make_flow("10.0.0.99", f"10.0.1.{i}", 80, conn_state="S0", ts_offset_s=i * 0.1)
+            for i in range(25)
+        ]
+        r1 = rule_scan_detection(flows, {"min_hosts": 20})
+        r2 = rule_scan_detection(flows, {"min_hosts": 20})
+
+        assert len(r1) == len(r2)
+        for f1, f2 in zip(r1, r2):
+            assert f1.rule_id == f2.rule_id
+            assert f1.src_ip == f2.src_ip
+            assert f1.description == f2.description
+            assert f1.confidence == f2.confidence
+
+    def test_prioritization_deterministic_ranking(self):
+        """Ties in priority scores are deterministically resolved by seq ascending."""
+        findings = [
+            ForensicFindingV1(seq=1, ts=datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+                              src_ip="10.0.0.1", rule_id="scan_detection.v1", confidence=0.8, description="d1"),
+            ForensicFindingV1(seq=2, ts=datetime(2026, 1, 1, 0, 0, 1, tzinfo=timezone.utc),
+                              src_ip="10.0.0.2", rule_id="scan_detection.v1", confidence=0.8, description="d2"),
+        ]
+        p1 = _prioritize_findings(findings)
+        p2 = _prioritize_findings(findings)
+        assert p1 == p2
+        assert p1[0]["seq"] == 1 and p1[0]["priority_rank"] == 1
+        assert p1[1]["seq"] == 2 and p1[1]["priority_rank"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Stage 10: Report completeness (requires DB — uses existing conftest fixtures)
 # ---------------------------------------------------------------------------
 class TestReportCompleteness:
     def test_report_summary_contains_algorithm_metadata(self, conn, store, seed, pcap_bytes):

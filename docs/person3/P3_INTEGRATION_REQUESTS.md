@@ -58,7 +58,37 @@ the content-addressed object store with the existing `artifact` kind, referenced
 
 ---
 
-## IR-003 — Finding Priority Field in Contract
+## IR-003 — DNS Query / SNI Domain Metadata in Flow Contract (FlowRecordV1)
+
+**Status:** Pending approval
+**Priority:** High (Required for complete L7 Domain IOC Matching)
+**Requested:** 2026-10-30
+**Target Owners:** Person 1 (Contracts), Person 4 (Capture & Flow Assembly)
+
+### Description
+Currently, `FlowRecordV1` (in `nextrace/contracts/v1.py`) only includes:
+```python
+service: str | None = Field(default=None, pattern=r"^[a-z0-9_,.-]{1,32}$")
+```
+This field stores protocol identifiers (e.g., `"dns"`, `"http"`, `"ssl"`), bounded to 32 characters. It does not store Fully Qualified Domain Names (FQDNs), which frequently exceed 32 characters.
+
+As a consequence, domain IOC matching against flow records cannot be performed on standard PCAP flow extractions without validated DNS/SNI metadata. P3 currently skips domain matching when `dns_metadata` is absent and records an explicit report limitation.
+
+### Proposed Contract Extension
+In `nextrace/contracts/v1.py`:
+```python
+# Optional L7 domain indicator captured during TLS ClientHello SNI or DNS query resolution
+domain: str | None = Field(default=None, max_length=253)
+```
+Or alternatively, provide an auxiliary `DnsRecordV1` event contract assembled during capture ingestion.
+
+### Current P3 Workaround
+P3 performs IOC matching strictly on validated L3/L4 indicators (exact IP hash sets and CIDR subnets). When an IOC snapshot contains `domains`, P3 checks for validated DNS metadata in `params["dns_metadata"]`. If unavailable, P3 explicitly records a report limitation:
+`"ioc_match: domain IOC matching was not performed (flow records lack validated DNS/SNI metadata; see IR-003)"`
+
+---
+
+## IR-004 — Finding Priority Field in Contract
 
 **Status:** Pending approval
 **Priority:** Low
@@ -84,4 +114,4 @@ of `{seq, priority_score, priority_rank}` dicts. No contract modification is nee
 
 ---
 
-*No items in this document are implemented. All require approval before coding.*
+*No items in this document are implemented in shared contracts. All require approval before coding.*

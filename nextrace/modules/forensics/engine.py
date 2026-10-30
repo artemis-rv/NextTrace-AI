@@ -112,29 +112,59 @@ def register_upload(conn: Connection, store: LocalObjectStore, user_id: UUID, fi
 
 
 # -- Stage 2: PCAP processing ---------------------------------------------------------------------
-def _flows_from_pcap(path: Path, sensor_id: UUID, budget_packets: int = 5_000_000) -> tuple[list[FlowRecordV1], dict[str, int]]:
+def _flows_from_pcap(
+    path: Path,
+    sensor_id: UUID,
+    budget_packets: int = 5_000_000,
+    budget_flows: int = 500_000,
+) -> tuple[list[FlowRecordV1], dict[str, Any]]:
     """Bounded PCAP parsing using P4-owned parser (do not modify parsing code).
 
     Returns (flows_sorted_by_ts_start, parse_stats).
-    All flows are held in RAM; for very large PCAPs the budget_packets limit controls peak memory.
-    Partial extraction is valid and is reported in parse_stats['truncated_at_budget'].
+    Memory envelope is bounded by both budget_packets (packet iteration limit)
+    and budget_flows (maximum accumulated flow records).
+    Partial extraction is tracked separately for packet and flow budgets.
     """
     asm = FlowAssembler()
     flows: list[FlowRecordV1] = []
     n = 0
+    truncated_packets = False
+    truncated_flows = False
+
     info = pcapmod.scan(path)
     for ts, data, wirelen, link in pcapmod.iter_packets(path):
         n += 1
-        if n > budget_packets:
+        if budget_packets > 0 and n > budget_packets:
+            truncated_packets = True
             break
-        flows.extend(asm.feed(decode(ts, data, wirelen, link if link is not None else (info.link_type or 1), sensor_id)))
-    flows.extend(asm.flush())
+        new_flows = asm.feed(decode(ts, data, wirelen, link if link is not None else (info.link_type or 1), sensor_id))
+        if new_flows:
+            if budget_flows > 0 and len(flows) + len(new_flows) >= budget_flows:
+                remaining_quota = max(0, budget_flows - len(flows))
+                flows.extend(new_flows[:remaining_quota])
+                truncated_flows = True
+                break
+            flows.extend(new_flows)
+
+    if not truncated_flows and not truncated_packets:
+        flushed = asm.flush()
+        if flushed:
+            if budget_flows > 0 and len(flows) + len(flushed) > budget_flows:
+                remaining_quota = max(0, budget_flows - len(flows))
+                flows.extend(flushed[:remaining_quota])
+                truncated_flows = True
+            else:
+                flows.extend(flushed)
+
     flows.sort(key=lambda f: f.ts_start)
     return flows, {
         "packets": n,
+        "flows_extracted": len(flows),
         "malformed": asm.stats.skipped_malformed,
         "non_ip": asm.stats.skipped_non_ip,
-        "truncated_at_budget": int(n > budget_packets),
+        "truncated_at_packet_budget": int(truncated_packets),
+        "truncated_at_flow_budget": int(truncated_flows),
+        "truncated_at_budget": int(truncated_packets or truncated_flows),
     }
 
 
@@ -194,12 +224,17 @@ def rule_ioc_match(flows: list[FlowRecordV1], params: dict[str, Any]) -> list[Fo
     """Stage 3 — IOC Matching.
 
     Matches flow IPs (src and dst) against a versioned threat-intelligence snapshot.
-    Uses exact hash-set lookup for IPs, CIDR prefix matching for networks, and normalized
-    domain matching (lowercased, stripped) when DNS service field is available.
+    Uses exact hash-set lookup for IPs and CIDR prefix matching for networks.
+
+    Domain IOC matching:
+    FlowRecordV1.service contains service/protocol names (e.g. "http", "dns"), NOT domain names.
+    Therefore, domain IOC matching is ONLY performed when actual validated DNS/SNI metadata
+    is provided via params["dns_metadata"] (mapping flow/IP to validated domain name).
+    If domain indicators are present in the snapshot but no validated DNS/SNI metadata is provided,
+    domain matching is skipped and explicitly reported as not performed in limitations.
 
     Snapshot must be provided via params["ioc_snapshot"] as a dict. If absent, expired,
-    or invalid, returns a single informational finding flagging the analysis as unavailable
-    so other detectors can still proceed independently.
+    or invalid, returns [] and caller adds a limitation entry.
 
     Algorithm complexity: O(F × N_net) where F = flows, N_net = number of network CIDRs.
     For realistic IOC sets (< 10k entries) this is negligible.
@@ -251,25 +286,32 @@ def rule_ioc_match(flows: list[FlowRecordV1], params: dict[str, Any]) -> list[Fo
                     confidence=confidence,
                 ))
 
-        # Domain matching: use service field if available (DNS-resolved service names)
-        if domain_set and f.service:
-            svc_lower = f.service.lower().strip()
-            if svc_lower in domain_set:
-                flow_key = f"{src_str}:{f.src_port}->{dst_str}:{f.dst_port}"
-                dom_key = (svc_lower, flow_key)
+    # Domain matching: ONLY performed when actual validated DNS/SNI metadata is available.
+    # FlowRecordV1.service is a protocol name (e.g. 'http', 'dns') with max 32 chars, NOT an FQDN.
+    dns_metadata = params.get("dns_metadata")
+    if domain_set and isinstance(dns_metadata, dict):
+        for flow_ref, domain in dns_metadata.items():
+            if not domain:
+                continue
+            norm_dom = str(domain).strip().lower().rstrip(".")
+            if norm_dom in domain_set:
+                dom_key = (norm_dom, str(flow_ref))
                 if dom_key not in seen:
                     seen.add(dom_key)
+                    matching_flow = next((f for f in flows if str(f.dst_ip) == str(flow_ref) or str(f.src_ip) == str(flow_ref)), None)
+                    ts = matching_flow.ts_start if matching_flow else (flows[0].ts_start if flows else datetime.now(timezone.utc))
+                    src = str(matching_flow.src_ip) if matching_flow else None
+                    dst = str(matching_flow.dst_ip) if matching_flow else None
                     out.append(ForensicFindingV1(
-                        seq=1, ts=f.ts_start,
-                        src_ip=src_str, dst_ip=dst_str,
+                        seq=1, ts=ts,
+                        src_ip=src, dst_ip=dst,
                         technique_id="T1071",
                         rule_id="ioc_match.v1",
                         description=(
-                            f"IOC domain match (service={svc_lower!r}) "
-                            f"in flow {flow_key}/{f.proto} "
+                            f"IOC domain match ({norm_dom}) from validated DNS/SNI metadata "
                             f"[snapshot_version={snapshot_version}]"
                         ),
-                        confidence=0.7,
+                        confidence=0.85,
                     ))
 
     return out
@@ -618,10 +660,17 @@ RULES: dict[str, Any] = {
 
 # -- Engine ---------------------------------------------------------------------------------------
 class DbForensicEngine:
-    def __init__(self, conn_factory: ConnFactory, store: LocalObjectStore, packet_budget: int = 5_000_000):
+    def __init__(
+        self,
+        conn_factory: ConnFactory,
+        store: LocalObjectStore,
+        packet_budget: int = 5_000_000,
+        flow_budget: int = 500_000,
+    ):
         self.conn_factory = conn_factory
         self.store = store
         self.packet_budget = packet_budget
+        self.flow_budget = flow_budget
 
     # -- port -----------------------------------------------------------------------------------
     def submit(self, request: ForensicJobRequestV1) -> UUID:
@@ -695,11 +744,15 @@ class DbForensicEngine:
         if not self.store.verify(ref):
             raise RuntimeError("source object failed integrity verification")
 
-        # Stage 2: PCAP extraction
+        # Configurable budgets
+        pkt_budget = int(rule_params.get("budget_packets", self.packet_budget))
+        flw_budget = int(rule_params.get("budget_flows", self.flow_budget))
+
+        # Stage 2: PCAP extraction with memory bounding (packets and flows)
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "source.pcap"
             self.store.copy_out(ref, path)
-            flows, parse_stats = _flows_from_pcap(path, row["requested_by"], self.packet_budget)
+            flows, parse_stats = _flows_from_pcap(path, row["requested_by"], pkt_budget, flw_budget)
 
         findings: list[ForensicFindingV1] = []
         artifacts: list[ForensicArtifactV1] = []
@@ -707,8 +760,12 @@ class DbForensicEngine:
             "rule-based heuristics with stated parameters; not validated detections",
             "payloads were not inspected; header/flow level only",
         ]
-        if parse_stats["truncated_at_budget"]:
-            limitations.append(f"analysis stopped at the packet budget ({self.packet_budget})")
+        if parse_stats.get("truncated_at_packet_budget"):
+            limitations.append(f"analysis stopped at packet budget ({pkt_budget} packets); partial capture analysis only")
+        if parse_stats.get("truncated_at_flow_budget"):
+            limitations.append(f"analysis stopped at flow budget ({flw_budget} flows); partial capture analysis only")
+        elif parse_stats.get("truncated_at_budget") and not parse_stats.get("truncated_at_packet_budget"):
+            limitations.append("analysis stopped at budget limit; partial capture analysis only")
 
         # Track which analyses were requested for IOC snapshot propagation
         requested_analyses: list[str] = params["analyses"]
@@ -720,18 +777,21 @@ class DbForensicEngine:
 
         for kind in requested_analyses:
             if kind == "flow_reconstruction":
+                gz_tmp_path: Path | None = None
                 try:
-                    buf = io.BytesIO()
-                    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz:
-                        w = csv.writer(io.TextIOWrapper(gz, encoding="utf-8", newline="", write_through=True))
-                        w.writerow(["ts_start", "ts_end", "src_ip", "src_port", "dst_ip", "dst_port", "proto",
-                                    "orig_bytes", "resp_bytes", "orig_pkts", "resp_pkts", "conn_state", "history"])
-                        for f in flows:
-                            w.writerow([f.ts_start.isoformat(), f.ts_end.isoformat() if f.ts_end else "",
-                                        f.src_ip, f.src_port, f.dst_ip, f.dst_port, f.proto,
-                                        f.orig_bytes, f.resp_bytes, f.orig_pkts, f.resp_pkts,
-                                        f.conn_state or "", f.history or ""])
-                    aref = self.store.put_bytes(buf.getvalue(), "export")
+                    # Disk-backed streaming export to avoid holding full gzip in RAM
+                    with tempfile.NamedTemporaryFile(suffix=".csv.gz", delete=False) as tf:
+                        gz_tmp_path = Path(tf.name)
+                        with gzip.GzipFile(filename="", fileobj=tf, mode="wb", mtime=0) as gz:
+                            w = csv.writer(io.TextIOWrapper(gz, encoding="utf-8", newline="", write_through=True))
+                            w.writerow(["ts_start", "ts_end", "src_ip", "src_port", "dst_ip", "dst_port", "proto",
+                                        "orig_bytes", "resp_bytes", "orig_pkts", "resp_pkts", "conn_state", "history"])
+                            for f in flows:
+                                w.writerow([f.ts_start.isoformat(), f.ts_end.isoformat() if f.ts_end else "",
+                                            f.src_ip, f.src_port, f.dst_ip, f.dst_port, f.proto,
+                                            f.orig_bytes, f.resp_bytes, f.orig_pkts, f.resp_pkts,
+                                            f.conn_state or "", f.history or ""])
+                    aref = self.store.put_path(gz_tmp_path, "export")
                     investigations.register_object(conn, aref, "export", "application/gzip")
                     artifacts.append(ForensicArtifactV1(
                         sha256=aref.hex, size_bytes=aref.size_bytes,
@@ -742,6 +802,12 @@ class DbForensicEngine:
                 except Exception as exc:
                     log.warning("forensics._run: flow_reconstruction failed: %s", exc)
                     limitations.append(f"flow_reconstruction export failed: {type(exc).__name__}")
+                finally:
+                    if gz_tmp_path is not None:
+                        try:
+                            gz_tmp_path.unlink(missing_ok=True)
+                        except Exception:
+                            pass
 
             elif kind == "ioc_match":
                 if not ioc_available:
@@ -751,6 +817,13 @@ class DbForensicEngine:
                     try:
                         ioc_results = rule_ioc_match(flows, rule_params)
                         findings.extend(ioc_results)
+                        # Explicitly report if domain indicators existed but no validated DNS metadata was available
+                        snapshot_domains = ioc_snapshot.get("domains") if isinstance(ioc_snapshot, dict) else None
+                        has_dns_metadata = bool(rule_params.get("dns_metadata"))
+                        if snapshot_domains and not has_dns_metadata:
+                            limitations.append(
+                                "ioc_match: domain IOC matching was not performed (flow records lack validated DNS/SNI metadata; see IR-003)"
+                            )
                     except Exception as exc:
                         log.warning("forensics._run: ioc_match failed: %s", exc)
                         limitations.append(f"ioc_match analysis failed: {type(exc).__name__}")
@@ -800,14 +873,17 @@ class DbForensicEngine:
                  for f in findings])
 
         # Stage 8: report generation with algorithm metadata
+        is_partial = bool(parse_stats.get("truncated_at_budget"))
         summary: dict[str, Any] = {
             "flows": len(flows),
             **parse_stats,
+            "is_partial_analysis": is_partial,
+            "analysis_status": "partial" if is_partial else "complete",
             "findings": len(findings),
             "tool": TOOL,
             "tool_version": TOOL_VERSION,
             "algorithms": {
-                "ioc_match": "hash_set+cidr+domain_normalize" if ioc_available else "unavailable",
+                "ioc_match": "hash_set+cidr+validated_dns" if ioc_available else "unavailable",
                 "scan_detection": "sliding_window_v2",
                 "beacon_detection": "median_mad_robust_cv_v2",
                 "timeline": "stable_sort+cross_finding_correlation_v2",
