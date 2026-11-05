@@ -1,0 +1,114 @@
+# Forensics track deployment: PostgreSQL 18 (shared schema), one-shot migration, the forensics
+# worker (Zeek inside), and an optional MISP instance (profile "misp").
+#
+#   cp .env.example .env            # set NEXTRACE_PSEUDONYM_PEPPER, NEXTRACE_FORENSICS_MISP_* ...
+#   docker compose -f docker-compose.forensics.yml up --build db migrate forensics-worker
+#   docker compose -f docker-compose.forensics.yml --profile misp up -d     # adds MISP at https://localhost:8443
+#
+# The worker shares the object store volume with the API (uploads are read from it, reports written to it)
+# and talks to the same database tables as the main pipeline (uploads, objects, forensic_*, audit_log).
+name: nextrace-forensics
+
+x-nextrace-env: &nextrace-env
+  NEXTRACE_DATABASE_URL: postgresql+psycopg2://nextrace_app:${POSTGRES_PASSWORD:-change-me}@db:5432/nextrace
+  NEXTRACE_REDIS_URL: ${NEXTRACE_REDIS_URL:-redis://redis:6379/0}
+  NEXTRACE_OBJECT_STORE_ROOT: /var/lib/nextrace/objects
+  NEXTRACE_PSEUDONYM_PEPPER: ${NEXTRACE_PSEUDONYM_PEPPER:?set in .env}
+  NEXTRACE_ENVIRONMENT: ${NEXTRACE_ENVIRONMENT:-staging}
+  NEXTRACE_LOG_JSON: "true"
+
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: nextrace
+      POSTGRES_USER: nextrace_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nextrace_app -d nextrace"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  migrate:
+    build: { context: ., dockerfile: docker/forensics/Dockerfile }
+    environment: *nextrace-env
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db: { condition: service_healthy }
+    restart: "no"
+
+  forensics-worker:
+    build: { context: ., dockerfile: docker/forensics/Dockerfile }
+    environment:
+      <<: *nextrace-env
+      NEXTRACE_FORENSICS_ZEEK_ENABLED: "true"
+      NEXTRACE_FORENSICS_ZEEK_SCRIPTS: /opt/nextrace/zeek/nextrace.zeek
+      NEXTRACE_FORENSICS_PACKET_BUDGET: ${NEXTRACE_FORENSICS_PACKET_BUDGET:-5000000}
+      NEXTRACE_FORENSICS_FLOW_BUDGET: ${NEXTRACE_FORENSICS_FLOW_BUDGET:-500000}
+      NEXTRACE_FORENSICS_MISP_URL: ${NEXTRACE_FORENSICS_MISP_URL:-}
+      NEXTRACE_FORENSICS_MISP_KEY: ${NEXTRACE_FORENSICS_MISP_KEY:-}
+      NEXTRACE_FORENSICS_MISP_VERIFY_SSL: ${NEXTRACE_FORENSICS_MISP_VERIFY_SSL:-true}
+      NEXTRACE_FORENSICS_MISP_SYNC_INTERVAL_S: ${NEXTRACE_FORENSICS_MISP_SYNC_INTERVAL_S:-3600}
+    volumes:
+      - objects:/var/lib/nextrace/objects
+      - forensics-work:/var/lib/nextrace/forensics
+    depends_on:
+      db: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    deploy:
+      resources:
+        limits: { memory: 4g }
+    restart: unless-stopped
+
+  # ---- optional MISP (profile: misp). Reference layout of github.com/MISP/misp-docker; tune for production.
+  misp-db:
+    profiles: [misp]
+    image: mariadb:11
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MISP_DB_ROOT_PASSWORD:-change-me-root}
+      MYSQL_DATABASE: misp
+      MYSQL_USER: misp
+      MYSQL_PASSWORD: ${MISP_DB_PASSWORD:-change-me}
+    volumes: [misp-db:/var/lib/mysql]
+    restart: unless-stopped
+
+  misp-redis:
+    profiles: [misp]
+    image: valkey/valkey:8
+    restart: unless-stopped
+
+  misp-modules:
+    profiles: [misp]
+    image: ghcr.io/misp/misp-docker/misp-modules:latest
+    environment: { REDIS_BACKEND: misp-redis }
+    depends_on: [misp-redis]
+    restart: unless-stopped
+
+  misp:
+    profiles: [misp]
+    image: ghcr.io/misp/misp-docker/misp-core:latest
+    environment:
+      BASE_URL: ${MISP_BASE_URL:-https://localhost:8443}
+      MYSQL_HOST: misp-db
+      MYSQL_DATABASE: misp
+      MYSQL_USER: misp
+      MYSQL_PASSWORD: ${MISP_DB_PASSWORD:-change-me}
+      REDIS_HOST: misp-redis
+      ADMIN_EMAIL: ${MISP_ADMIN_EMAIL:-admin@admin.test}
+      ADMIN_PASSWORD: ${MISP_ADMIN_PASSWORD:-change-me-admin}
+      ADMIN_KEY: ${NEXTRACE_FORENSICS_MISP_KEY:-}
+      DISABLE_SSL_REDIRECT: "true"
+    ports: ["8443:443", "8080:80"]
+    volumes: [misp-files:/var/www/MISP/app/files]
+    depends_on: [misp-db, misp-redis, misp-modules]
+    restart: unless-stopped
+
+volumes:
+  pgdata: {}
+  objects: {}
+  forensics-work: {}
+  misp-db: {}
+  misp-files: {}

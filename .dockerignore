@@ -1,0 +1,12 @@
+.git
+.env
+var/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+bench/results/
+reports/
+research_notes/
+tests/
+docs/
