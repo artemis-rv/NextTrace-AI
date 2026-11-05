@@ -376,3 +376,57 @@ All P3-owned implementation responsibilities (Stages 1 through 8, memory optimiz
 ### Final Completion Decision
 **BLOCKED — P3 IMPLEMENTATION COMPLETE, INTEGRATION VERIFICATION PENDING**
 
+
+---
+
+## 9. v3 — Zeek + MISP stage pipeline (2026-11-02)
+
+Full design in `docs/person3/FORENSICS_PIPELINE.md`. Summary of what changed on `feature/p3-forensics`:
+
+| Area | v2 (2026-10-30) | v3 (2026-11-02) |
+|---|---|---|
+| Structure | one 970-line `engine.py` with rule functions | `engine.py` (lifecycle only) + `pipeline.py` + `context.py` + `settings.py` + `zeek.py` + `misp.py` + `stages/s1..s8` (one file per stage, replaceable) |
+| Stage 2 | P4 parser + FlowAssembler | same baseline; Zeek enrichment (UIDs, Community ID, names, file hashes) when `zeek` is on PATH |
+| Stage 3 | inline `params.ioc_snapshot`, IP/CIDR only; domains blocked on IR-003 | MISP-synchronised snapshot (cache → object store → inline), IP/CIDR/domain/file-hash, MISP context on every match |
+| Stage 4 | sliding-window distinct-port counting | Threshold Random Walk (Jung et al. 2004) + Zeek `Scan::` notices; Zeek thresholds for classification |
+| Stage 5 | median+MAD CV | median+MAD CV + request-size dispersion, protocol-periodic port exclusion, `min_period_s` |
+| Stage 6 | first-activity + IOC/scan proximity | stable (ts, source, insertion) ordering, Zeek notices/weird on the timeline, R1 shared-UID / R2 host-proximity / R3 recon→beacon rules |
+| Stage 7 | weight × confidence | weight × confidence × MISP factor (threat level, to_ids, sightings, tags) + corroboration bonus, reasons recorded |
+| Stage 8 | JSON report | JSON report (final) + Markdown report TEMPLATE artifact with TODO notes |
+| Deploy | none | `docker/forensics/Dockerfile` (zeek/zeek:lts + venv), `docker-compose.forensics.yml` (db, migrate, worker, optional MISP profile), `scripts/forensics_worker.py` |
+| Config | constants in code | `ForensicSettings` (`NEXTRACE_FORENSICS_*`), documented in `.env.example` |
+| Tests | `test_p3_extended.py` (69, imported private helpers) | `test_forensics_stages.py` (25 tests, no DB: adapters, every stage, pipeline e2e with a fake Zeek) + unchanged `test_forensics.py` (3, DB) |
+
+Invariants preserved: SHA-256 verified before parsing and before serving; rule ids `scan_detection.v1`,
+`beacon_detection.v1`, `ioc_match.v1`, `timeline.v1`, `timeline_correlation.v1` unchanged; findings are
+heuristics with stated parameters; authorisation only through `investigations`; no contract or schema
+change (MISP context, UIDs and priorities live in `summary` JSONB and the report object).
+
+Verification on 2026-11-02: `tests/test_forensics_stages.py` passes locally. `tests/test_forensics.py`
+(database lifecycle) was **skipped** on the development machine because the local PostgreSQL rejected
+the test credentials and Docker Desktop was not running; run it with
+`NEXTRACE_TEST_DATABASE_URL=postgresql+psycopg2://postgres:<pw>@127.0.0.1:5432/nextrace_test python -m pytest tests/test_forensics.py`.
+The container image was not built on this machine (no daemon); the Dockerfile guards the Zeek scan-policy
+step so the build succeeds whether `misc/scan` is bundled (Zeek <6), packaged (`zeek/ncsa/bro-simple-scan`, Zeek 6+) or absent.
+
+---
+
+## 10. Stage 7 — hypothesis validation for missing evidence (2026-11-03)
+
+Prompted by Liu, Singhal & Wijesekera, *A Logic-Based Network Forensics Model for Evidence Analysis*.
+Design, justification, worked numbers and sources: `docs/person3/FORENSICS_PIPELINE.md` section 9.
+
+| Change | Files |
+|---|---|
+| New stage 7: abduction over an attack-step KB, Bayesian LRs with sensor visibility for missing evidence, time-order check, noisy-OR compromise propagation, ENFSI verbal scale, `hypothesis.v1` findings, evidence-graph artifact | `stages/s7_hypothesis.py`, `hypothesis_kb.py` |
+| Prioritisation becomes stage 8, adds hypothesis-support bonus and a finer dedup key (rule, src, dst, technique, minute) | `stages/s8_prioritize.py` (renamed from `s7_prioritize.py`) |
+| Reporting becomes stage 9; Markdown TEMPLATE gains "Hypotheses and missing evidence"; summary maps evidence ids to finding seq | `stages/s9_report.py` (renamed from `s8_report.py`) |
+| Stage 3 domain matches record the matched IP (needed to orient domain evidence) | `stages/s3_ioc.py` |
+| Settings `NEXTRACE_FORENSICS_HYPOTHESIS_ENABLED`, `INTERNAL_NETS`, `HYP_*` | `settings.py`, `pipeline.py`, `.env.example` |
+| 6 new tests (ENFSI bands, scenario abduction, visible vs invisible absence, lateral time order + exfiltration + propagation, known scanner + priority bonus, disable switch) | `tests/test_forensics_stages.py` |
+
+Verification 2026-11-03: `tests/test_forensics_stages.py` 31 passed; full suite 130 passed against
+PostgreSQL 18 (container `nextrace-test-pg`, port 55432); in-image run with Zeek 8.0.9 recorded below.
+In the rebuilt `nextrace-forensics` image (Zeek 8.0.9, `Scan::Port_Scan` emitted) the scenario gives: C2 10.0.0.7 → 203.0.113.5
+supported (posterior 0.96, LR 506), recon from 10.0.0.99 plausible (0.78, LR 67; authorised scanner not excluded), abduced initial
+access to 10.0.0.7 inconclusive (evidence predates capture), abduced C2 on 10.0.0.99 inconclusive (0.23); supporting evidence carries Zeek UIDs.

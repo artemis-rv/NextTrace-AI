@@ -115,3 +115,37 @@ of `{seq, priority_score, priority_rank}` dicts. No contract modification is nee
 ---
 
 *No items in this document are implemented in shared contracts. All require approval before coding.*
+
+## IR-002 — status update (2026-11-02)
+
+**Status:** Implemented on the P3 side, no integration change needed.
+`misp.sync_snapshot` stores the IOC snapshot as `kind=artifact` (content-addressed) and registers it through
+`investigations.register_object`; stage 3 accepts `params["ioc_snapshot_sha256"]` and verifies the object before use.
+
+## IR-003 — domain metadata: resolved without a contract change (2026-11-02)
+
+Domain IOC matching now uses names observed by Zeek (`ssl.log` SNI, `http.log` Host, `dns.log` answers) attached
+in stage 2, or caller-supplied `params["dns_metadata"]`. No change to `FlowRecordV1` is requested any more.
+
+## IR-004 — Forensics worker container and audit action names
+
+**Status:** Informational (no code change required from integration)
+**Requested:** 2026-11-02
+
+- New deployable: `docker/forensics/Dockerfile` + `docker-compose.forensics.yml` + `scripts/forensics_worker.py`. The worker
+  uses the shared `Settings` (database URL, object-store root) and `core.composition.default_conn_factory`; it adds no tables.
+- New `audit_log` action strings emitted by P3: `forensics.misp_sync` (object_type `ioc_snapshot`). Existing actions unchanged.
+- `forensics.complete` details now include `stages`, `zeek` status and the IOC snapshot version.
+- Request: if the platform publishes an allow-list of audit actions, add `forensics.misp_sync`.
+
+## IR-005 — Optional `AnalysisKind` for hypothesis validation
+
+**Status:** Pending approval (non-blocking)
+**Requested:** 2026-11-03
+
+Stage 7 (hypothesis validation) runs by default whenever detections exist, using the existing finding
+contract (`rule_id = "hypothesis.v1"`, confidence = posterior). Callers can switch it off with
+`params.hypothesis_validation = false` today. For explicit opt-in from the API, add
+`"hypothesis_validation"` to `AnalysisKind` in `nextrace/contracts/forensics.py` (central contracts owner).
+No schema change: hypothesis records live in `forensic_analyses.summary` and the report object; the
+evidence graph is a normal `artifact` object.
