@@ -88,7 +88,7 @@ def train(args: argparse.Namespace) -> dict:
                     "test_uncalibrated_ece": expected_calibration_error(sigmoid(test_logits), y[te]) if len(te) else None},
         "history": history, "categories": categories,
         "caveats": ["metrics are on this dataset's chronological test split only",
-                    "no claim about live traffic performance; see docs/backend/implementation-status.md"],
+                    "no claim about live traffic performance; templates only"],
     }
     save_artifact(model, args.out, {"scaler_mean": mean.tolist(), "scaler_std": std.tolist(), "temperature": T, "categories": categories,
                                     "trained_at": report["trained_at"], "split_manifest": report["split"], "metrics": report["metrics"],

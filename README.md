@@ -1,18 +1,37 @@
 # NextTrace-AI
 
-AI-based network attack forecasting and forensic platform.
+Network attack forecasting research and platform.
 
-This repository contains:
+## Current focus: Paper A (comparison of models and datasets)
 
-* the **database and storage layer** (PostgreSQL 18 schema and migrations, bounded Redis cache, content-addressed
-  object store, retention, legal holds, verified firewall-action state machine) — start at
-  [docs/database/README.md](docs/database/README.md);
-* the **backend**: versioned contracts, a modular-monolith pipeline (capture → temporal states → detection →
-  progression forecasting → correlation → alerts → policy-gated response), a separate forensics pipeline, an HTTP
-  API, and the four-person ownership map — start at [docs/backend/README.md](docs/backend/README.md).
+After an attack has started, predict from network alerts:
+- **H1: the attacker's next different ATT&CK tactic** (15 tactics in v19, plus END). Reported as top-1/top-2/top-3 accuracy and macro-F1.
+- **H2: the time until that tactic starts.** Reported as error on log time and 10–90% interval coverage.
 
-Models ship as typed slots: a deterministic baseline runs today, the LSTM+Attention detector trains with the included
-script, and the GNN/world-model slots are honest templates that report `unavailable` until a validated artifact exists.
-Nothing in the pipeline substitutes fake predictions for a missing model.
+| | |
+|---|---|
+| **Datasets** | CPTC-2018 Suricata alerts from the SAGE repository (leave-one-team-out); NF-CSE-CIC-IDS2018-v3 flows (paired-day split) |
+| **Compared models** | majority, Markov-1, n-gram, HMM (Chadza-style), Random Forest; LSTM + attention (ours), GRU, Transformer; rSPDFA (reproduction pending). Time: per-tactic quantiles, last gap, semi-Markov Weibull, our log-normal time head |
 
-New contributors: start with [CONTRIBUTING.md](CONTRIBUTING.md).
+## Layout
+
+| Path | What |
+|---|---|
+| `forecaster/` | **Paper A code** (package `ntforecast`): readers, episodes, targets, encoder arms, heads, baselines, run scripts, tests. See `forecaster/README.md` |
+| `research_notes/` | Research notes, kept local (gitignored). Start at `research_notes/finalized/` (design, results §8a–8e, roadmap) and `research_notes/baseline_papers/extraction/00_SUMMARY.md` (baseline papers) |
+| `nextrace/`, `tests/`, `migrations/`, `docker/`, `docs/` | The earlier product backend (storage, API, forensics pipeline, response connectors), kept for later integration. See `docs/backend/README.md` and `docs/database/README.md` |
+
+Data lives outside git, in `E:/nextrace-data/`: events, sequences, runs, each with a manifest.
+
+## Run (from `forecaster/`)
+
+```bash
+pip install -e .[test]
+python -m pytest tests -q
+python -m ntforecast ingest-cptc --root E:/nextrace-data --dataset cptc2018 --sage <SAGE repo> --cptc <alerts/cptc-2018/*.json.gz>
+python -m ntforecast ingest-nf   --root E:/nextrace-data --dataset cic2018_nf --csv NF-CICIDS2018-v3.csv --attacker-flows
+python -m ntforecast stats|sequences|train --root E:/nextrace-data --dataset <name> --config configs/<file>.yaml
+python scripts/cptc_loto.py E:/nextrace-data          # our model, leave-one-team-out
+python scripts/cptc_arms_loto.py E:/nextrace-data     # baselines + LSTM/GRU/Transformer, leave-one-team-out
+python scripts/run_baselines.py <seqdir> label|tactic <out.json>
+```

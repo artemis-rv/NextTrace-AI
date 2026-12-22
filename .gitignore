@@ -6,3 +6,9 @@ __pycache__/
 *.egg-info/
 bench/results/*.json
 research_notes/
+research_notes.zip
+experiments/
+forecaster/
+forecaster_handover.zip
+hackathon_decks/
+reports/

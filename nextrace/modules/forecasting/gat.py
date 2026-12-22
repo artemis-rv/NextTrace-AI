@@ -2,7 +2,7 @@
 implemented and unit-tested for shapes; the training objective and target encoding are the owner's decision.
 
 Target under consideration (RESEARCH REQUIRED): per-node next-technique distribution over the next k windows, learned
-from labelled multi-stage captures. Alternatives documented in docs/backend/algorithm-and-architecture-decisions.md.
+from labelled multi-stage captures. Pre-reset template; current forecasting research lives in forecaster/.
 """
 from __future__ import annotations
 

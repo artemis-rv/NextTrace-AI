@@ -1,6 +1,6 @@
 """Transparent risk scoring. Every score carries its inputs, weights, formula and weights version so an analyst
 can recompute it. Weights are configuration and unvalidated (vendor playbooks multiply likelihood, severity and
-asset criticality; no SOC-specific standard exists, see docs/backend/research.md)."""
+asset criticality; no SOC-specific standard exists, no standard reference)."""
 from __future__ import annotations
 
 import math

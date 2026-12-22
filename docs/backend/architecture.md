@@ -150,4 +150,4 @@ policy engine, response lifecycle with verification, forensic engine with three 
 
 Templates (typed, refuse to pretend): `LiveCaptureSource._reader`, `TorchGATForecaster`, `RSSMWorldModel`,
 `NftablesConnector`, `ShapExplainer` (real code, needs a trained detector and background rows), SHAP/LLM wiring in
-composition. See `implementation-status.md`.
+composition. Current research direction: see `research_notes/finalized/` (local).
